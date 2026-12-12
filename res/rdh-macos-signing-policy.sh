@@ -43,6 +43,30 @@ require_sha256() {
     [[ "$1" =~ ^[0-9a-f]{64}$ ]] || fail "invalid SHA-256 value for $2"
 }
 
+# RustDesk 1.5.5 adds camera support. Only the exact, one-way addition is approved.
+is_camera_upgrade() {
+    python3 - "$1.entitlements.json" "$2" "$3" <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+path, baseline, candidate = sys.argv[1:]
+if not Path(path).is_file():
+    sys.exit(1)
+raw = Path(path).read_bytes()
+if hashlib.sha256(raw).hexdigest() != baseline:
+    sys.exit(1)
+approved = json.loads(raw)
+key = "com.apple.security.device.camera"
+if not isinstance(approved, dict) or key in approved:
+    sys.exit(1)
+approved[key] = True
+expected = json.dumps(approved, sort_keys=True, separators=(",", ":")) + "\n"
+sys.exit(0 if hashlib.sha256(expected.encode()).hexdigest() == candidate else 1)
+PY
+}
+
 verify_report_pair() {
     local baseline_report="$1"
     local candidate_report="$2"
@@ -82,6 +106,7 @@ verify_report_pair() {
     require_sha256 "$baseline_entitlements" "baseline entitlements"
     require_sha256 "$candidate_entitlements" "candidate entitlements"
     [[ "$candidate_entitlements" == "$baseline_entitlements" ]] ||
+        is_camera_upgrade "$baseline_report" "$baseline_entitlements" "$candidate_entitlements" ||
         fail "candidate entitlements do not match baseline"
 
     printf 'signing_continuity=ok team_id=%s\n' "$candidate_team"

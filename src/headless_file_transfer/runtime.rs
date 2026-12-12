@@ -283,6 +283,7 @@ fn run_inner(args: HeadlessFileTransferArgs) -> Result<i32, HeadlessFileTransfer
             None,
             None,
             None,
+            "",
         );
     }
 

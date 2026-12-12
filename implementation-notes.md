@@ -1,10 +1,12 @@
 # Implementation Notes
 
-## RustDesk-Herbin 1.5.0 baseline
+## RustDesk-Herbin 1.5.5 baseline
 
-- Upstream baseline: official RustDesk tag `1.5.0`, commit
-  `fada664df7a294d1d1a9ca3e7cd3637069122f17`, integrated onto RDH revision 25
-  (`4edd6ffa45c56912ebdb0f53d4705cfc107576cf`).
+- Upstream baseline: official RustDesk tag `1.5.5`, commit
+  `c8fcee54fa301850cbe22190e0c2dc38ba4f67bf`, integrated onto 1.5.0-rdh.2
+  (`c79ee97142132e270ad67ed48ba3ffe543638e04`). Keep the upstream
+  `CoreMainAction` exit semantics, direct launchd daemon executable, trusted
+  device initialization and automatic login selection for both headless CLIs.
 - Product identity remains isolated as `RustDesk-Herbin`, bundle ID
   `com.herbin.rustdesk`, URL scheme `rustdesk-herbin://`, and independent macOS
   config and launchd namespaces.
@@ -66,9 +68,12 @@
 ## Build and distribution
 
 - macOS builds remain CI-first through `.github/workflows/codex-macos-herbin.yml`.
-- The 1.5.0 candidate uses the macOS 15 ARM runner because macOS 14 retirement
-  brownouts have begun. Native dependencies follow the official 1.5.0 vcpkg
-  baseline, CMake 4.3 and NASM 2.16.03; Rust 1.81 and Flutter 3.24.5 remain.
+- The 1.5.5 candidate follows upstream macOS ARM builds on macOS 26 with
+  Flutter 3.44.9, its matching source and lockfile patches, and Rust 1.81.
+- The only approved change to the signed permission set is the addition of
+  `com.apple.security.device.camera=true` for upstream View Camera. The policy
+  verifies the old entitlement digest before deriving the allowed new digest.
+  macOS camera consent is still required. No other entitlement may change.
 - Until a Developer ID certificate is available, CI artifacts are ad-hoc signed,
   not notarized, and explicitly marked `installable=false`. The workflow proves
   build and signature integrity only; it does not produce the persistent-host
@@ -140,7 +145,7 @@ No public compatibility layer is retained for the removed shortcut mapping.
 
 ## macOS headless file transfer CLI
 
-- Both headless CLIs use the upstream 1.5.0 `base` crate for message types and
+- Both headless CLIs use the upstream `base` crate for message types and
   native file-transfer helpers. Rendezvous/authentication remain in
   `hbb_common`; no RDH wire-protocol fork or compatibility shim is introduced.
 - `--file-transfer --headless` owns only the combined form before Flutter
@@ -156,6 +161,6 @@ No public compatibility layer is retained for the removed shortcut mapping.
   postflight; real acceptance independently compares external SHA-256 values.
 
 Pending acceptance: candidate terminal and file-transfer sessions with old/new
-peers; external SHA-256 checks for push/pull; the official 1.5.0 special-window
+peers; external SHA-256 checks for push/pull; the official 1.5.5 special-window
 matrix; sustained macOS server physical footprint. Installation remains separate
 from source, CI, and offline artifact verification.

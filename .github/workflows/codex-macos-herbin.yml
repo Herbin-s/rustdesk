@@ -6,17 +6,17 @@ on:
       source_ref:
         description: Branch or tag containing the RDH candidate source
         required: true
-        default: "rdh/candidate-1.5.0"
+        default: "rdh/candidate-1.5.5"
       rdh_revision:
         description: RDH revision for this upstream version
         required: true
-        default: "2"
+        default: "1"
 
 permissions:
   contents: read
 
 env:
-  FLUTTER_VERSION: "3.24.5"
+  FLUTTER_VERSION: "3.44.9"
   FLUTTER_RUST_BRIDGE_VERSION: "1.80.1"
   CARGO_EXPAND_VERSION: "1.0.95"
   MAC_RUST_VERSION: "1.81"
@@ -26,19 +26,15 @@ env:
 jobs:
   build-macos-herbin:
     name: build macOS aarch64 RustDesk-Herbin
-    runs-on: macos-15
+    runs-on: macos-26
+    env:
+      MIN_MACOS_VERSION: "12.3"
     steps:
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
           fetch-depth: 0
+          persist-credentials: false
           ref: ${{ inputs.source_ref }}
           submodules: recursive
 
@@ -63,11 +59,14 @@ jobs:
       - name: Install build runtime
         run: |
           test "$(uname -m)" = "arm64"
-          brew install llvm create-dmg pkg-config
+          brew install llvm create-dmg gnu-sed
+          if ! command -v pkg-config >/dev/null; then
+            brew install pkg-config
+          fi
 
       - name: Install CMake for vcpkg
         run: |
-          # The 1.5.0 vcpkg baseline uses CMake 4.3+ SPDX string operations.
+          # The pinned vcpkg baseline uses CMake 4.3+ SPDX string operations.
           python3 -m venv "$RUNNER_TEMP/rdh-cmake"
           "$RUNNER_TEMP/rdh-cmake/bin/python" -m pip install "cmake==${VCPKG_CMAKE_VERSION}"
           "$RUNNER_TEMP/rdh-cmake/bin/cmake" --version
@@ -79,6 +78,10 @@ jobs:
           curl --fail --location \
             https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/macosx/nasm-2.16.03-macosx.zip \
             --output "$RUNNER_TEMP/nasm-2.16.03-macosx.zip"
+          (
+            cd "$RUNNER_TEMP"
+            echo "0d29bcd8a5fc617333f4549c7c1f93d1866a4a0915c40359e0a8585bb1a5aa75  nasm-2.16.03-macosx.zip" | shasum -a 256 -c -
+          )
           unzip "$RUNNER_TEMP/nasm-2.16.03-macosx.zip" -d "$RUNNER_TEMP"
           "$RUNNER_TEMP/nasm-2.16.03/nasm" --version
           echo "$RUNNER_TEMP/nasm-2.16.03" >> "$GITHUB_PATH"
@@ -89,17 +92,22 @@ jobs:
           channel: stable
           flutter-version: ${{ env.FLUTTER_VERSION }}
 
-      - name: Patch Flutter
-        run: |
-          cd "$(dirname "$(dirname "$(which flutter)")")"
-          if [ "${FLUTTER_VERSION}" = "3.24.5" ]; then
-            git apply "${GITHUB_WORKSPACE}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
-          fi
+      - name: Keep CocoaPods for Flutter 3.44
+        run: flutter config --no-enable-swift-package-manager
 
       - name: Workaround for Flutter frame issue
         run: |
           cd "$(dirname "$(which flutter)")"
           sed -i -e 's/_setFramesEnabledState(false);/\/\/_setFramesEnabledState(false);/g' ../packages/flutter/lib/src/scheduler/binding.dart
+
+      - name: Patch RustDesk sources for Flutter 3.44
+        run: |
+          export PATH="$(brew --prefix gnu-sed)/libexec/gnubin:$PATH"
+          bash .github/patches/apply_flutter_3.44_source_patches.sh
+
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9
@@ -108,18 +116,10 @@ jobs:
           targets: aarch64-apple-darwin
           components: rustfmt
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        with:
-          prefix-key: macos-herbin-aarch64
-
-      - name: Install Flutter Rust Bridge
+      - name: Generate Flutter Rust Bridge for the checked-out source
         run: |
           cargo install cargo-expand --version "${CARGO_EXPAND_VERSION}" --locked
           cargo install flutter_rust_bridge_codegen --version "${FLUTTER_RUST_BRIDGE_VERSION}" --features uuid --locked
-          pushd flutter
-          flutter pub get
-          popd
           ~/.cargo/bin/flutter_rust_bridge_codegen \
             --rust-input ./src/flutter_ffi.rs \
             --dart-output ./flutter/lib/generated_bridge.dart \
@@ -129,13 +129,16 @@ jobs:
         working-directory: flutter
         run: flutter test --no-pub test/rdh_settings_page_test.dart
 
-      - name: Setup vcpkg with GitHub Actions binary cache
+      - name: Set up vcpkg without GitHub Actions caches
+        # Like upstream's packaged builds, this artifact must not consume mutable CI caches.
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2
         with:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
 
       - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: "clear"
         run: |
           if ! "$VCPKG_ROOT/vcpkg" install --x-install-root="$VCPKG_ROOT/installed"; then
             find "$VCPKG_ROOT/" -name "*.log" -print -exec cat {} \;
@@ -143,43 +146,36 @@ jobs:
           fi
 
       - name: Test RDH focused contracts
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ env.MIN_MACOS_VERSION }}
         run: |
-          MACOSX_DEPLOYMENT_TARGET=10.14 \
-            cargo test --locked --lib common::tests::custom_rendezvous_without_explicit_api_does_not_enable_audit \
-              --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
-              -- --exact --nocapture
-          MACOSX_DEPLOYMENT_TARGET=10.14 \
-            cargo test --locked --lib hbbs_http::sync \
-              --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
-              -- --nocapture
-          MACOSX_DEPLOYMENT_TARGET=10.14 \
-            cargo test --locked --lib rdh_cli \
-              --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
-              -- --nocapture
-          MACOSX_DEPLOYMENT_TARGET=10.14 \
-            cargo test --locked --lib rdh_features \
-              --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
-              -- --nocapture
-          MACOSX_DEPLOYMENT_TARGET=10.14 \
-            cargo test --locked --lib window_targeting \
-              --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
-              -- --nocapture
-          MACOSX_DEPLOYMENT_TARGET=10.14 \
-            cargo test --locked --lib server::memory_watchdog \
-              --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
-              -- --nocapture
-          MACOSX_DEPLOYMENT_TARGET=10.14 \
-            cargo test --locked --lib headless_file_transfer \
-              --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
-              -- --nocapture
-          MACOSX_DEPLOYMENT_TARGET=10.14 \
-            cargo test --locked --lib headless_terminal \
-              --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
-              -- --nocapture
+          cargo test --locked --lib common::tests::custom_rendezvous_without_explicit_api_does_not_enable_audit \
+            --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
+            -- --exact --nocapture
+          cargo test --locked --lib hbbs_http::sync \
+            --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
+            -- --nocapture
+          cargo test --locked --lib rdh_cli \
+            --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
+            -- --nocapture
+          cargo test --locked --lib rdh_features \
+            --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
+            -- --nocapture
+          cargo test --locked --lib window_targeting \
+            --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
+            -- --nocapture
+          cargo test --locked --lib server::memory_watchdog \
+            --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
+            -- --nocapture
+          cargo test --locked --lib headless_file_transfer \
+            --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
+            -- --nocapture
+          cargo test --locked --lib headless_terminal \
+            --features flutter,hwcodec,unix-file-copy-paste,screencapturekit \
+            -- --nocapture
 
       - name: Build RustDesk-Herbin for macOS
         run: |
-          MIN_MACOS_VERSION="12.3"
           sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
           sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
           sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
@@ -192,24 +188,18 @@ jobs:
           test -d "$APP"
           test "$(defaults read "$PWD/$APP/Contents/Info" CFBundleIdentifier)" = "com.herbin.rustdesk"
           test "$(defaults read "$PWD/$APP/Contents/Info" CFBundleName)" = "RustDesk-Herbin"
+          test "$(lipo -archs "$APP/Contents/MacOS/RustDesk-Herbin")" = "arm64"
+          test "$(lipo -archs "$APP/Contents/MacOS/service")" = "arm64"
 
       - name: Ad-hoc sign app (not notarized)
         run: |
           APP="./flutter/build/macos/Build/Products/Release/RustDesk-Herbin.app"
-          ENTITLEMENTS="$(mktemp)"
+          ENTITLEMENTS="$(mktemp "$RUNNER_TEMP/rdh-entitlements.XXXXXX")"
+          trap 'rm -f "$ENTITLEMENTS"' EXIT
           cp flutter/macos/Runner/Release.entitlements "$ENTITLEMENTS"
           /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.disable-library-validation bool true' "$ENTITLEMENTS" || \
             /usr/libexec/PlistBuddy -c 'Set :com.apple.security.cs.disable-library-validation true' "$ENTITLEMENTS"
-          find "$APP/Contents/Frameworks" -type d -name '*.framework' -prune -print0 | while IFS= read -r -d '' framework; do
-            codesign --force --sign - --options runtime "$framework"
-          done
-          find "$APP/Contents/Frameworks" -type f -name '*.dylib' -print0 | while IFS= read -r -d '' dylib; do
-            codesign --force --sign - --options runtime "$dylib"
-          done
-          codesign --force --sign - --options runtime "$APP/Contents/MacOS/service"
-          codesign --force --sign - --options runtime --entitlements "$ENTITLEMENTS" "$APP"
-          codesign --verify --deep --strict --verbose=4 "$APP"
-          rm -f "$ENTITLEMENTS"
+          bash .github/scripts/sign-macos-app.sh "$APP" - "$ENTITLEMENTS"
 
       - name: Test macOS headless launcher before AppKit
         run: |

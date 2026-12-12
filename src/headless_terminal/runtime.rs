@@ -693,6 +693,7 @@ fn run_inner(args: HeadlessTerminalArgs) -> Result<i32, HeadlessTerminalError> {
             None,
             None,
             None,
+            "",
         );
         apply_cli_persistence(&mut config, args.persistent);
     }

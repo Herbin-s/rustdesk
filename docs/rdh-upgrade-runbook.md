@@ -40,10 +40,11 @@ preprocessing and must not add file watching or private window APIs.
 
 Custom keyboard mapping and high-volume mouse diagnostics must remain absent.
 
-## 1.5.0 integration decisions
+## 1.5.5 integration decisions
 
-- Integrate official tag `1.5.0` (`fada664`) onto the complete rdh.25 source
-  (`4edd6ffa`), not the fork's old build-workflow `master` branch.
+- Integrate official tag `1.5.5` (`c8fcee54`) onto the complete 1.5.0-rdh.2
+  source (`c79ee971`). Preserve the upstream direct launchd service executable,
+  trusted device startup and command exit handling.
 - Keep both headless CLIs, their CLI discovery gate, saved credentials, relay,
   terminal persistence, byte fidelity, transfer completion and no-overwrite
   contracts. Client message types and file helpers now belong to `base`.
@@ -245,20 +246,20 @@ restore, or switch it. Start only when `git status --porcelain` has been reviewe
 ```bash
 PROJECT_ROOT="/Volumes/DevData/Development/RustDesk-Herbin"
 REPO="$PROJECT_ROOT/source"
-TARGET_TAG="1.5.0"
-RDH_BASE="4edd6ffa45c56912ebdb0f53d4705cfc107576cf"
+TARGET_TAG="1.5.5"
+RDH_BASE="c79ee97142132e270ad67ed48ba3ffe543638e04"
 CANDIDATE_BRANCH="rdh/candidate-${TARGET_TAG}"
 WORKTREE="$PROJECT_ROOT/worktrees/rdh-${TARGET_TAG}"
 
 git -C "$REPO" fetch origin "refs/tags/${TARGET_TAG}:refs/tags/${TARGET_TAG}"
-git -C "$REPO" fetch fork fix/disable-implicit-management-sync
+git -C "$REPO" fetch fork rdh/candidate-1.5.0
 git -C "$REPO" worktree add -b "$CANDIDATE_BRANCH" "$WORKTREE" "$RDH_BASE"
 git -C "$WORKTREE" merge --no-ff "$TARGET_TAG"
 git -C "$WORKTREE" submodule update --init --recursive
 ```
 
 For a later upgrade, resolve `RDH_BASE` to the latest verified complete RDH
-source first; the values above describe the 1.5.0 upgrade baseline.
+source first; the values above describe the 1.5.5 upgrade baseline.
 
 Resolve conflicts by preserving current upstream behavior first, then reapplying
 the patch contract above. Never recover an entire conflicted input or keyboard file
@@ -364,7 +365,10 @@ The promoted candidate must pass all of these gates:
 - `codesign --verify --deep --strict` succeeds;
 - signature is not ad-hoc and Team ID equals the baseline;
 - candidate and baseline Designated Requirements are byte-for-byte identical;
-- candidate and baseline app entitlements are identical;
+- candidate and baseline app entitlements match, except for the approved
+  one-way addition of `com.apple.security.device.camera=true` in 1.5.5.
+  Keep the canonical entitlement JSON files beside the reports to verify this
+  change. Camera use still requires separate permission from macOS.
 - source commit, input DMG SHA-256, signing identity SHA-1, Team ID, and requirement
   digests are recorded in promotion metadata;
 - promotion metadata says `signature=apple-development`, `installable=true`, and
@@ -435,6 +439,8 @@ Test from an official Windows controller and from iPhone/iPad mouse mode:
 - repeat with AltTab and DockDoor running;
 - disconnect and reconnect once;
 - confirm Screen Recording, Accessibility, and Input Monitoring remain effective.
+- For View Camera, verify that the macOS consent prompt is respected and test
+  access only with explicit permission.
 - inspect bounded `tccd` logs and confirm there is no `Failed to match existing
   code requirement` event for RDH Screen Capture or Listen Event access.
 

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+import hashlib
+import json
 import subprocess
 import tempfile
 import unittest
@@ -93,6 +95,27 @@ class SigningContinuityPolicyTests(unittest.TestCase):
 
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Designated Requirement does not match baseline", result.stderr)
+
+    def test_only_adding_camera_is_approved(self) -> None:
+        def signed_report(report, permissions):
+            raw = (json.dumps(permissions, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            Path(str(report) + ".entitlements.json").write_bytes(raw)
+            write_report(report, entitlements_sha256=hashlib.sha256(raw).hexdigest())
+
+        with tempfile.TemporaryDirectory() as directory:
+            baseline = Path(directory) / "baseline.txt"
+            candidate = Path(directory) / "candidate.txt"
+            original = {"com.apple.security.device.audio-input": True}
+            camera = {**original, "com.apple.security.device.camera": True}
+            signed_report(baseline, original)
+            signed_report(candidate, camera)
+            self.assertEqual(self.run_policy(baseline, candidate).returncode, 0)
+            self.assertNotEqual(self.run_policy(candidate, baseline).returncode, 0)
+            signed_report(candidate, {**camera, "com.apple.security.get-task-allow": True})
+            self.assertNotEqual(self.run_policy(baseline, candidate).returncode, 0)
+            signed_report(candidate, camera)
+            write_report(baseline, entitlements_sha256=HASH_B)
+            self.assertNotEqual(self.run_policy(baseline, candidate).returncode, 0)
 
     def test_rejects_entitlements_drift(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
