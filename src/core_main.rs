@@ -1,14 +1,22 @@
-#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[cfg(target_os = "windows")]
 use crate::client::translate;
 #[cfg(not(debug_assertions))]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use crate::platform::breakdown_callback;
+use base::config::keys;
 #[cfg(not(debug_assertions))]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use hbb_common::platform::register_breakdown_handler;
+use base::platform::register_breakdown_handler;
 use hbb_common::{config, log};
 #[cfg(windows)]
 use tauri_winrt_notification::{Duration, Sound, Toast};
+
+fn should_dispatch_flutter_connection(args: &[String], requested: bool) -> bool {
+    requested
+        && !crate::headless_terminal::is_requested(args)
+        && !crate::headless_file_transfer::is_requested(args)
+        && !crate::rdh_cli::is_unsupported_headless(args)
+}
 
 #[macro_export]
 macro_rules! my_println{
@@ -22,16 +30,55 @@ macro_rules! my_println{
     };
 }
 
+pub enum CoreMainAction {
+    StartUi(Vec<String>),
+    ExitFailure(hbb_common::anyhow::Error),
+}
+
+#[cfg(target_os = "macos")]
+fn finish_macos_update(result: hbb_common::ResultType<()>) -> Option<CoreMainAction> {
+    match result {
+        Ok(()) => None,
+        Err(err) => Some(CoreMainAction::ExitFailure(err)),
+    }
+}
+
 /// shared by flutter and sciter main function
 ///
 /// [Note]
 /// If it returns [`None`], then the process will terminate, and flutter gui will not be started.
-/// If it returns [`Some`], then the process will continue, and flutter gui will be started.
+/// If it returns [`Some`], the action determines whether to start the UI or report failure.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub fn core_main() -> Option<Vec<String>> {
+pub fn core_main() -> Option<CoreMainAction> {
+    let startup_args = std::env::args().skip(1).collect::<Vec<_>>();
+    if let Some(exit) = crate::rdh_cli::classify_current_metadata(&startup_args) {
+        crate::rdh_cli::emit(&exit);
+        if exit.status != 0 {
+            std::process::exit(exit.status);
+        }
+        return None;
+    }
+    if crate::rdh_cli::is_unsupported_headless(&startup_args) {
+        let exit = crate::rdh_cli::unsupported_headless_exit();
+        crate::rdh_cli::emit(&exit);
+        std::process::exit(exit.status);
+    }
+
+    crate::common::apply_fork_identity();
+    // Before global_init: with drm its is_x11() can read Config (allow-drm-capture), and Config
+    // loads from a path named after the custom client's app name. global_init's first two steps
+    // run first, for the custom client: its signature check uses libsodium, and the probe child
+    // must not get past its dispatch. global_init repeats both.
+    #[cfg(all(target_os = "linux", feature = "drm"))]
+    {
+        crate::common::init_sodium();
+        crate::platform::linux::dispatch_wayland_display_probe();
+        crate::load_custom_client();
+    }
     if !crate::common::global_init() {
         return None;
     }
+    #[cfg(not(all(target_os = "linux", feature = "drm")))]
     crate::load_custom_client();
     #[cfg(windows)]
     if !crate::platform::windows::bootstrap() {
@@ -59,6 +106,7 @@ pub fn core_main() -> Option<Vec<String>> {
                 "--view-camera",
                 "--port-forward",
                 "--terminal",
+                "--terminal-admin",
                 "--rdp",
             ]
             .contains(&arg.as_str())
@@ -113,11 +161,11 @@ pub fn core_main() -> Option<Vec<String>> {
     }
     #[cfg(windows)]
     if args.contains(&"--connect".to_string()) || args.contains(&"--view-camera".to_string()) {
-        hbb_common::platform::windows::start_cpu_performance_monitor();
+        base::platform::windows::start_cpu_performance_monitor();
     }
     #[cfg(feature = "flutter")]
-    if _is_flutter_invoke_new_connection {
-        return core_main_invoke_new_connection(std::env::args());
+    if should_dispatch_flutter_connection(&args, _is_flutter_invoke_new_connection) {
+        return core_main_invoke_new_connection(std::env::args()).map(CoreMainAction::StartUi);
     }
     let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
     if click_setup && !config::is_disable_installation() {
@@ -127,11 +175,15 @@ pub fn core_main() -> Option<Vec<String>> {
     if args.contains(&"--noinstall".to_string()) {
         args.clear();
     }
+    // The portable wrapper injects `--install` when its name ends with `install.exe`,
+    // including `no-install.exe`. Drop the argument instead of exiting so disabled
+    // clients can continue running as portable applications.
+    if config::is_disable_installation() {
+        args.retain(|arg| arg != "--install");
+        flutter_args.retain(|arg| arg != "--install");
+    }
     if args.len() > 0 {
-        if args[0] == "--version" {
-            println!("{}", crate::VERSION);
-            return None;
-        } else if args[0] == "--build-date" {
+        if args[0] == "--build-date" {
             println!("{}", crate::BUILD_DATE);
             return None;
         }
@@ -160,10 +212,26 @@ pub fn core_main() -> Option<Vec<String>> {
     }
     hbb_common::init_log(false, &log_name);
 
+    if crate::headless_file_transfer::is_requested(&args) {
+        let exit_code = crate::headless_file_transfer::run_cli(&args);
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return None;
+    }
+
+    if crate::headless_terminal::is_requested(&args) {
+        let exit_code = crate::headless_terminal::run_cli(&args);
+        if exit_code != 0 {
+            std::process::exit(exit_code);
+        }
+        return None;
+    }
+
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
     if args.len() > 0 && args[0].starts_with(&crate::get_uri_prefix()) {
-        return try_send_by_dbus(args[0].clone());
+        return try_send_by_dbus(args[0].clone()).map(CoreMainAction::StartUi);
     }
 
     #[cfg(windows)]
@@ -183,9 +251,6 @@ pub fn core_main() -> Option<Vec<String>> {
         crate::platform::elevate_or_run_as_system(click_setup, _is_elevate, _is_run_as_system);
         return None;
     }
-    #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    init_plugins(&args);
     if args.is_empty() || crate::common::is_empty_uni_link(&args[0]) {
         #[cfg(target_os = "macos")]
         {
@@ -222,6 +287,10 @@ pub fn core_main() -> Option<Vec<String>> {
                 }
                 return None;
             } else if args[0] == "--update" {
+                // The elevated updater cannot delete its running verified copy.
+                if let Err(err) = platform::schedule_current_verified_update_file_cleanup() {
+                    log::warn!("Failed to schedule verified update file cleanup: {}", err);
+                }
                 if config::is_disable_installation() {
                     return None;
                 }
@@ -331,38 +400,8 @@ pub fn core_main() -> Option<Vec<String>> {
         }
         #[cfg(target_os = "macos")]
         {
-            use crate::platform;
             if args[0] == "--update" {
-                if args.len() > 1 && args[1].ends_with(".dmg") {
-                    // Version check is unnecessary unless downgrading to an older version
-                    // that lacks "update dmg" support. This is a special case since we cannot
-                    // detect the version before extracting the DMG, so we skip the check.
-                    let dmg_path = &args[1];
-                    println!("Updating from DMG: {}", dmg_path);
-                    match platform::update_from_dmg(dmg_path) {
-                        Ok(_) => {
-                            println!("Update process from DMG started successfully.");
-                            // The new process will handle the rest. We can exit.
-                        }
-                        Err(err) => {
-                            eprintln!("Failed to start update from DMG: {}", err);
-                        }
-                    }
-                } else {
-                    println!("Starting update process...");
-                    log::info!("Starting update process...");
-                    let _text = match platform::update_me() {
-                        Ok(_) => {
-                            println!("{}", translate("Updated successfully!".to_string()));
-                            log::info!("Updated successfully!");
-                        }
-                        Err(err) => {
-                            eprintln!("Update failed with error: {}", err);
-                            log::error!("Update failed with error: {err}");
-                        }
-                    };
-                }
-                return None;
+                return finish_macos_update(crate::manual_update::execute_macos_update(&args));
             }
         }
         if args[0] == "--remove" {
@@ -528,7 +567,11 @@ pub fn core_main() -> Option<Vec<String>> {
                     let options = crate::ipc::get_options();
                     println!("{}", options.get(&args[1]).unwrap_or(&"".to_owned()));
                 } else if args.len() == 3 {
+                    #[cfg(all(target_os = "linux", feature = "drm"))]
+                    let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
                     crate::ipc::set_option(&args[1], &args[2]);
+                    #[cfg(all(target_os = "linux", feature = "drm"))]
+                    crate::ipc::sync_drm_capture_to_service_blocking(drm_capture_was_on);
                 }
             } else {
                 println!("Installation and administrative privileges required!");
@@ -660,7 +703,8 @@ pub fn core_main() -> Option<Vec<String>> {
                         None
                     }
                 };
-                let new_id = get_value("--id");
+                // An empty --id (e.g. an unset var) would deploy a blank id; the Android flow guards this too (#15146).
+                let new_id = get_value("--id").filter(|s| !s.is_empty());
                 match crate::ui_interface::deploy_device(token, new_id) {
                     crate::ui_interface::DeployResult::Ok => {
                         println!("Device deployed.");
@@ -689,6 +733,15 @@ pub fn core_main() -> Option<Vec<String>> {
                 println!("Installation and administrative privileges required!");
             }
             return None;
+        } else if should_handle_window_targeting_cli(&args, cfg!(target_os = "macos")) {
+            #[cfg(target_os = "macos")]
+            {
+                let exit_code = crate::window_targeting::run_cli(&args[1..]);
+                if exit_code != 0 {
+                    std::process::exit(exit_code);
+                }
+            }
+            return None;
         } else if args[0] == "--check-hwcodec-config" {
             #[cfg(feature = "hwcodec")]
             crate::ipc::hwcodec_process();
@@ -708,14 +761,6 @@ pub fn core_main() -> Option<Vec<String>> {
             // call connection manager to establish connections
             // meanwhile, return true to call flutter window to show control panel
             crate::ui_interface::start_option_status_sync();
-        } else if args[0] == "--cm-no-ui" {
-            #[cfg(feature = "flutter")]
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            {
-                crate::ui_interface::start_option_status_sync();
-                crate::flutter::connection_manager::start_cm_no_ui();
-            }
-            return None;
         } else if args[0] == "--whiteboard" {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
@@ -729,46 +774,13 @@ pub fn core_main() -> Option<Vec<String>> {
                 crate::platform::gtk_sudo::exec();
             }
             return None;
-        } else {
-            #[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            if args[0] == "--plugin-install" {
-                if args.len() == 2 {
-                    crate::plugin::change_uninstall_plugin(&args[1], false);
-                } else if args.len() == 3 {
-                    crate::plugin::install_plugin_with_url(&args[1], &args[2]);
-                }
-                return None;
-            } else if args[0] == "--plugin-uninstall" {
-                if args.len() == 2 {
-                    crate::plugin::change_uninstall_plugin(&args[1], true);
-                }
-                return None;
-            }
         }
     }
     //_async_logger_holder.map(|x| x.flush());
     #[cfg(feature = "flutter")]
-    return Some(flutter_args);
+    return Some(CoreMainAction::StartUi(flutter_args));
     #[cfg(not(feature = "flutter"))]
-    return Some(args);
-}
-
-#[inline]
-#[cfg(all(feature = "flutter", feature = "plugin_framework"))]
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn init_plugins(args: &Vec<String>) {
-    if args.is_empty() || "--server" == (&args[0] as &str) {
-        #[cfg(debug_assertions)]
-        let load_plugins = true;
-        #[cfg(not(debug_assertions))]
-        let load_plugins = crate::platform::is_installed();
-        if load_plugins {
-            crate::plugin::init();
-        }
-    } else if "--service" == (&args[0] as &str) {
-        hbb_common::allow_err!(crate::plugin::remove_uninstalled());
-    }
+    return Some(CoreMainAction::StartUi(args));
 }
 
 fn import_config(path: &str) {
@@ -811,7 +823,7 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--connect" | "--play" | "--file-transfer" | "--view-camera" | "--port-forward"
-            | "--terminal" | "--rdp" => {
+            | "--terminal" | "--terminal-admin" | "--rdp" => {
                 authority = Some((&arg.to_string()[2..]).to_owned());
                 id = args.next();
             }
@@ -822,6 +834,9 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
             }
             "--relay" => {
                 param_array.push(format!("relay=true"));
+            }
+            "--request-approval" => {
+                param_array.push("request-approval=true".to_owned());
             }
             // inner
             "--switch_uuid" => {
@@ -910,6 +925,11 @@ fn is_root() -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn is_user_main_ipc_scope_cli_command(args: &[String]) -> bool {
+    is_user_main_ipc_scope_cli_command_for_platform(args, cfg!(target_os = "macos"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn is_user_main_ipc_scope_cli_command_for_platform(args: &[String], is_macos: bool) -> bool {
     matches!(
         args.first().map(String::as_str),
         Some("--password")
@@ -920,12 +940,16 @@ fn is_user_main_ipc_scope_cli_command(args: &[String]) -> bool {
             | Some("--option")
             | Some("--assign")
             | Some("--deploy")
-    )
+    ) || should_handle_window_targeting_cli(args, is_macos)
+}
+
+fn should_handle_window_targeting_cli(args: &[String], is_macos: bool) -> bool {
+    is_macos && matches!(args.first().map(String::as_str), Some("--window-targeting"))
 }
 
 #[inline]
 fn is_cli_setting_change_disabled() -> bool {
-    let option = config::keys::OPTION_ALLOW_COMMAND_LINE_SETTINGS_WHEN_SETTINGS_DISABLED;
+    let option = keys::OPTION_ALLOW_COMMAND_LINE_SETTINGS_WHEN_SETTINGS_DISABLED;
     let allow_command_line_settings =
         config::option2bool(option, &crate::get_builtin_option(option));
     config::is_disable_settings() && !allow_command_line_settings
@@ -981,6 +1005,102 @@ mod tests {
         ] {
             assert!(!is_user_main_ipc_scope_cli_command(&args(&[command])));
         }
+    }
+
+    #[test]
+    fn window_targeting_cli_falls_through_outside_macos() {
+        let command = args(&["--window-targeting", "status"]);
+        assert!(should_handle_window_targeting_cli(&command, true));
+        assert!(!should_handle_window_targeting_cli(&command, false));
+        assert!(is_user_main_ipc_scope_cli_command_for_platform(
+            &command, true
+        ));
+        assert!(!is_user_main_ipc_scope_cli_command_for_platform(
+            &command, false
+        ));
+        assert!(!should_handle_window_targeting_cli(
+            &args(&["--connect"]),
+            true
+        ));
+    }
+
+    #[test]
+    fn headless_terminal_is_not_dispatched_to_flutter() {
+        assert!(should_dispatch_flutter_connection(
+            &args(&["--terminal", "175116438"]),
+            true
+        ));
+        assert!(!should_dispatch_flutter_connection(
+            &args(&["--terminal", "--headless", "175116438"]),
+            true
+        ));
+        assert!(!should_dispatch_flutter_connection(
+            &args(&["--terminal", "175116438", "--headless"]),
+            true
+        ));
+    }
+
+    #[test]
+    fn headless_file_transfer_is_not_dispatched_to_flutter() {
+        assert!(should_dispatch_flutter_connection(
+            &args(&["--file-transfer", "175116438"]),
+            true
+        ));
+        assert!(!should_dispatch_flutter_connection(
+            &args(&[
+                "--file-transfer",
+                "--headless",
+                "175116438",
+                "push",
+                "a",
+                "b",
+            ]),
+            true
+        ));
+        assert!(should_dispatch_flutter_connection(
+            &args(&["--terminal", "175116438"]),
+            true
+        ));
+    }
+
+    #[test]
+    fn unsupported_headless_command_is_not_dispatched_to_flutter() {
+        assert!(!should_dispatch_flutter_connection(
+            &args(&["--connect", "--headless", "175116438"]),
+            true
+        ));
+    }
+
+    #[test]
+    fn headless_file_transfer_hook_follows_logging_and_precedes_terminal_dispatch() {
+        let source = include_str!("core_main.rs");
+        let flutter_return = ["core_main_invoke_new_connection", "(std::env::args())"].concat();
+        let file_transfer_exclusion =
+            ["!crate::headless_file_transfer", "::is_requested(args)"].concat();
+        let file_transfer_hook = ["crate::headless_file_transfer", "::run_cli(&args)"].concat();
+        let terminal_hook = ["crate::headless_terminal", "::run_cli(&args)"].concat();
+
+        assert!(
+            source.find(&file_transfer_exclusion).unwrap() < source.find(&flutter_return).unwrap()
+        );
+        assert!(
+            source
+                .find("hbb_common::init_log(false, &log_name);")
+                .unwrap()
+                < source.find(&file_transfer_hook).unwrap()
+        );
+        assert!(source.find(&file_transfer_hook).unwrap() < source.find(&terminal_hook).unwrap());
+    }
+
+    #[test]
+    fn terminal_admin_headless_is_claimed_for_a_usage_error() {
+        let command = args(&["--terminal-admin", "--headless", "175116438"]);
+        assert!(crate::headless_terminal::is_requested(&command));
+        assert!(matches!(
+            crate::headless_terminal::classify(&command, true),
+            crate::headless_terminal::HeadlessTerminalDispatch::Invalid(_)
+        ));
+        assert!(!should_dispatch_flutter_connection(&command, true));
     }
 }
 
